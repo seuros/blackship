@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.5](https://github.com/seuros/blackship/compare/blackship-v0.6.4...blackship-v0.6.5) (2026-12-17)
+
+
+### Bug Fixes
+
+* **deps:** rama 0.5 in place of ureq, mcp-host 0.39 ([#53](https://github.com/seuros/blackship/issues/53)) ([b5faf89](https://github.com/seuros/blackship/commit/b5faf8977d19d22bbe3425ea55955f31ed64ac49))
+
 ## [0.6.4](https://github.com/seuros/blackship/compare/blackship-v0.6.3...blackship-v0.6.4) (2026-11-26)
 
 
