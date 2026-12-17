@@ -8,14 +8,91 @@
 use crate::error::{Error, Result};
 use crate::manifest::RetryConfig;
 use chrono_machines::{Exponential, Retry};
+use rama::Layer as _;
+use rama::Service as _;
+use rama::error::BoxError;
+use rama::http::client::{BlockingHttpClient, BlockingResponse, EasyHttpWebClient};
+use rama::http::layer::follow_redirect::FollowRedirectLayer;
+use rama::http::layer::required_header::AddRequiredRequestHeadersLayer;
+use rama::http::{HeaderValue, Request, Response, StatusCode};
+use rama::net::client::ProxyEnvLayer;
+use rama::service::BoxService;
 use rand::{RngExt, rng};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Write};
 use std::num::NonZeroU8;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
+
+type Client = BlockingHttpClient<BoxService<Request, Response, BoxError>>;
+
+/// Why a request got no usable response.
+#[derive(Debug)]
+enum FetchError {
+    /// The server answered with a 4xx or 5xx.
+    Status(StatusCode),
+    /// No answer at all: DNS, connect, TLS, a broken stream.
+    Transport(BoxError),
+}
+
+impl std::fmt::Display for FetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Status(status) => write!(f, "http status: {status}"),
+            Self::Transport(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// The client every outbound request goes through.
+///
+/// It follows redirects, honours the curl proxy variables (`https_proxy`,
+/// `all_proxy`, ...) and verifies TLS against the host's certificate store,
+/// so a mirror signed by a CA the operator installed works. Requests run on
+/// the client's own runtime thread: call it from a plain thread, never from
+/// an async task.
+fn client() -> std::result::Result<&'static Client, FetchError> {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let agent = HeaderValue::from_static(concat!("blackship/", env!("CARGO_PKG_VERSION")));
+    let layers = (
+        AddRequiredRequestHeadersLayer::new().with_user_agent_header_value(agent),
+        FollowRedirectLayer::new(),
+        ProxyEnvLayer::new(),
+    );
+    let client =
+        BlockingHttpClient::try_new(layers.into_layer(EasyHttpWebClient::default()).boxed())
+            .map_err(|e| FetchError::Transport(e.into()))?;
+    Ok(CLIENT.get_or_init(|| client))
+}
+
+/// Send one request; a 4xx or 5xx answer is an error, as the callers expect.
+fn send(head_only: bool, url: &str) -> std::result::Result<BlockingResponse, FetchError> {
+    let client = client()?;
+    let request = if head_only {
+        client.head(url)
+    } else {
+        client.get(url)
+    };
+    let response = request.send().map_err(FetchError::Transport)?;
+    let status = response.status();
+    if status.is_client_error() || status.is_server_error() {
+        return Err(FetchError::Status(status));
+    }
+    Ok(response)
+}
+
+/// GET `url` once and drop the body: a dead-man ping.
+pub fn ping(url: &str) -> Result<()> {
+    send(false, url)
+        .map(drop)
+        .map_err(|e| Error::DownloadFailed(format!("GET {url}: {e}")))
+}
 
 /// Create a retry streak from `RetryConfig`.
 ///
@@ -43,11 +120,12 @@ pub fn backoff_from_config(config: &RetryConfig) -> Result<Retry> {
 /// become a 200 after five backoff sleeps, so retrying one just stalls the
 /// caller for the full budget before reporting what the first response already
 /// said. 408 and 429 are the retryable exceptions.
-fn is_retryable(err: &ureq::Error) -> bool {
+fn is_retryable(err: &FetchError) -> bool {
     match err {
-        ureq::Error::StatusCode(408 | 429) => true,
-        ureq::Error::StatusCode(code) => !(400..500).contains(code),
-        _ => true,
+        FetchError::Status(status) => {
+            matches!(status.as_u16(), 408 | 429) || !status.is_client_error()
+        }
+        FetchError::Transport(_) => true,
     }
 }
 
@@ -56,7 +134,7 @@ fn retry_call<T>(
     url: &str,
     retry_config: &RetryConfig,
     what: &str,
-    mut call: impl FnMut() -> std::result::Result<T, ureq::Error>,
+    mut call: impl FnMut() -> std::result::Result<T, FetchError>,
 ) -> Result<T> {
     let mut backoff = backoff_from_config(retry_config)?;
     let mut rng = rng();
@@ -109,7 +187,7 @@ pub fn download_file(
     eprintln!("Downloading: {url}");
 
     // Make HTTP request with retry
-    let response = retry_call(url, retry_config, "Download", || ureq::get(url).call())?;
+    let response = retry_call(url, retry_config, "Download", || send(false, url))?;
 
     // Get content length if available
     let content_length: Option<u64> = response
@@ -136,7 +214,7 @@ pub fn download_file(
         })?;
 
     // Download with progress
-    let mut reader = response.into_body().into_reader();
+    let mut reader = response.into_body();
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 65536]; // 64KB buffer, on the heap
     let mut downloaded: u64 = 0;
@@ -216,11 +294,10 @@ pub fn sha256_file(path: &Path) -> Result<String> {
 
 /// Fetch a text file (like MANIFEST) and return its contents
 pub fn fetch_text(url: &str, retry_config: &RetryConfig) -> Result<String> {
-    let response = retry_call(url, retry_config, "Fetch", || ureq::get(url).call())?;
+    let response = retry_call(url, retry_config, "Fetch", || send(false, url))?;
 
     response
-        .into_body()
-        .read_to_string()
+        .try_into_string()
         .map_err(|e| Error::DownloadFailed(format!("Failed to read response body: {e}")))
 }
 
@@ -230,7 +307,7 @@ pub fn fetch_text(url: &str, retry_config: &RetryConfig) -> Result<String> {
 /// use this to pick a mirror path, and an unreachable URL is indistinguishable
 /// from an absent one for that purpose.
 pub fn url_exists(url: &str, retry_config: &RetryConfig) -> bool {
-    retry_call(url, retry_config, "Probe", || ureq::head(url).call()).is_ok()
+    retry_call(url, retry_config, "Probe", || send(true, url)).is_ok()
 }
 
 #[cfg(test)]

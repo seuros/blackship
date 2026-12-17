@@ -128,6 +128,10 @@ impl Host {
     /// # Errors
     ///
     /// Not root, an invalid or existing name, or a failed fetch, extract or ZFS step.
+    ///
+    /// # Panics
+    ///
+    /// When called from an async task: the download blocks. Use `spawn_blocking`.
     pub fn bootstrap(&self, plan: &Bootstrap) -> Result<Release> {
         Error::require_root("bootstrapping a release")?;
         let layout = self.layout();
