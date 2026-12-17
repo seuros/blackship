@@ -8,8 +8,7 @@ use rama::Layer as _;
 use rama::error::BoxError;
 use rama::futures::GracefulStream;
 use rama::futures::async_stream::stream_fn;
-use rama::futures::future::{Either, select};
-use rama::graceful::{Shutdown, WeakShutdownGuard};
+use rama::graceful::{Scope, WeakScope};
 use rama::http::layer::error_handling::ErrorHandlerLayer;
 use rama::http::protocols::html::{IntoHtml as _, body, h1, head, html, meta, p, script, title};
 use rama::http::server::HttpServer;
@@ -19,7 +18,6 @@ use rama::http::service::web::response::{DatastarScript, IntoResponse, Sse};
 use rama::http::sse::datastar::{DatastarEvent, PatchElements};
 use rama::http::sse::server::KeepAlive;
 use rama::net::address::SocketAddress;
-use rama::rt::Executor;
 use rama::utils::str::NonEmptyStr;
 
 use crate::error::{Error, Result};
@@ -32,11 +30,11 @@ const GRACE: Duration = Duration::from_secs(2);
 /// Jails named in the manifest, plus the shutdown signal streams end on.
 struct Ui {
     names: Vec<String>,
-    shutdown: WeakShutdownGuard,
+    shutdown: WeakScope,
 }
 
 impl Ui {
-    fn new(config: Option<&BlackshipConfig>, shutdown: WeakShutdownGuard) -> Self {
+    fn new(config: Option<&BlackshipConfig>, shutdown: WeakScope) -> Self {
         let names = config.map_or_else(Vec::new, |config| {
             config
                 .jails
@@ -62,7 +60,7 @@ pub fn listen_addr(addr: &str) -> Result<SocketAddress> {
             "--listen expects an address and port such as 127.0.0.1:7341: {e}"
         ))
     })?;
-    if !addr.ip_addr.is_loopback() {
+    if !addr.ip_addr().is_loopback() {
         return Err(Error::InvalidArgument(format!(
             "refusing to serve the unauthenticated UI on {addr}: use a loopback address"
         )));
@@ -121,36 +119,27 @@ async fn stream(State(ui): State<Arc<Ui>>) -> impl IntoResponse {
             }
         }
     });
-    Sse::new(GracefulStream::new(
-        ui.shutdown.clone().into_cancelled(),
-        events,
-    ))
-    .with_keep_alive(KeepAlive::new())
+    Sse::new(GracefulStream::new(ui.shutdown.cancelled(), events)).with_keep_alive(KeepAlive::new())
 }
 
 /// Serve until interrupted.
 pub async fn serve(addr: SocketAddress, config: Option<&BlackshipConfig>) -> Result<()> {
-    let shutdown = Shutdown::default();
-    let ui = Arc::new(Ui::new(config, shutdown.guard_weak()));
+    let scope = Scope::new().with_default_signal().with_grace(GRACE);
+    let ui = Arc::new(Ui::new(config, scope.clone_weak()));
     let router = Router::new_with_state(ui)
         .with_get("/", page)
         .with_get("/datastar.js", datastar)
         .with_get("/stream", stream);
 
     eprintln!("blackship ui (unauthenticated placeholder) on http://{addr}/");
-    let serving = shutdown.spawn_task_fn(async move |guard| {
-        HttpServer::auto(Executor::graceful(guard))
-            .listen(addr, Arc::new(ErrorHandlerLayer::new().into_layer(router)))
-            .await
-    });
-    let stopped = shutdown.shutdown_with_limit(GRACE);
-
-    match select(Box::pin(serving), Box::pin(stopped)).await {
-        Either::Left((served, _)) => served
-            .map_err(|e| Error::User(format!("UI server task failed: {e}")))?
-            .map_err(|e| Error::User(format!("UI server failed: {e}"))),
-        Either::Right(_) => Ok(()),
-    }
+    // Returns once the signal cancels the scope, or at once when the bind fails.
+    HttpServer::auto(&scope)
+        .listen(addr, Arc::new(ErrorHandlerLayer::new().into_layer(router)))
+        .await
+        .map_err(|e| Error::User(format!("UI server failed: {e}")))?;
+    // Open connections get GRACE to finish; past it the scope aborts them.
+    drop(scope.join().await);
+    Ok(())
 }
 
 #[cfg(test)]

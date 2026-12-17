@@ -337,7 +337,7 @@ fn spawn_usage_sampler(bridge: Arc<Mutex<bridge::Bridge>>, sampled: Vec<String>,
 fn spawn_monitor_ping(url: String) {
     std::thread::spawn(move || {
         loop {
-            if let Err(e) = ureq::get(&url).call() {
+            if let Err(e) = crate::supply::ping(&url) {
                 eprintln!("Warning: monitor ping to {url} failed: {e}");
             }
             std::thread::sleep(std::time::Duration::from_secs(300));

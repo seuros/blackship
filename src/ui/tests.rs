@@ -19,7 +19,7 @@ fn fragment_carries_version_and_counts_under_the_patched_id() {
 
 #[test]
 fn no_manifest_means_no_jails() {
-    let ui = Ui::new(None, Shutdown::no_signal().guard_weak());
+    let ui = Ui::new(None, WeakScope::detached());
 
     assert_eq!(ui.names.len(), 0);
     assert_eq!(ui.running(), 0);
